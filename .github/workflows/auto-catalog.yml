@@ -1,0 +1,123 @@
+name: Auto-update Boosted Store catalogue
+on:
+  release:
+    types: [published, edited, deleted, unpublished, released, prereleased]
+  workflow_dispatch:
+  schedule:
+    - cron: '23 */6 * * *'
+  push:
+    branches: [main]
+    paths: ['.github/workflows/auto-catalog.yml']
+permissions:
+  contents: write
+concurrency:
+  group: boosted-catalogue
+  cancel-in-progress: false
+jobs:
+  catalogue:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Inspect published APKs and update catalogue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PYTHON'
+          import base64, hashlib, json, os, pathlib, re, subprocess, tempfile, urllib.request
+          
+          repo = os.environ['GITHUB_REPOSITORY']
+          branch = 'main'
+          limit = 200 * 1024 * 1024
+          pkg_pattern = re.compile(r'com\.boosted\.[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*')
+          
+          def api(path, method='GET', payload=None):
+              request = urllib.request.Request('https://api.github.com/repos/'+repo+'/'+path,
+                  data=None if payload is None else json.dumps(payload).encode(), method=method,
+                  headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'], 'Accept':'application/vnd.github+json', 'User-Agent':'Boosted-Catalog', 'Content-Type':'application/json','X-GitHub-Api-Version':'2022-11-28'})
+              with urllib.request.urlopen(request,timeout=60) as response:
+                  return json.load(response)
+          
+          def pages(path):
+              for page in range(1,101):
+                  items=api(path+'?'+f'per_page=100&page={page}')
+                  yield from items
+                  if len(items)<100: return
+              raise RuntimeError('Too many pages')
+          
+          def parse_badging(text):
+              line=next((x for x in text.splitlines() if x.startswith('package: ')), '')
+              fields=dict(re.findall(r"(\w+)='([^']*)'",line))
+              pkg=fields.get('name','')
+              if not pkg_pattern.fullmatch(pkg) or len(pkg)>200: return None
+              if fields.get('split'): raise ValueError('Split APK is not standalone')
+              code=int(fields['versionCode'])+(int(fields.get('versionCodeMajor','0'))<<32)
+              version=fields.get('versionName','')
+              name=next((x[len("application-label:'"):-1] for x in text.splitlines() if x.startswith("application-label:'") and x.endswith("'")),pkg)
+              if not name.strip() or len(name)>120: name=pkg
+              if code<1 or len(version)>80: raise ValueError('Invalid APK version')
+              return dict(package=pkg, name=name, versionCode=code, versionName=version)
+          
+          def get_apk(asset,path):
+              url=asset['browser_download_url']
+              if not url.startswith('https://github.com/'+repo+'/releases/download/'): raise ValueError('Unexpected release URL')
+              size=asset['size']
+              if size<=0 or size>limit: raise ValueError('APK size exceeds supported limit or is empty')
+              digest=hashlib.sha256(); count=0
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'Boosted-Catalog'}),timeout=120) as response, path.open('wb') as out:
+                  if not response.geturl().startswith('https://'): raise ValueError('Insecure download redirect')
+                  while True:
+                      data=response.read(65536)
+                      if not data: break
+                      count+=len(data)
+                      if count>limit: raise ValueError('APK too large')
+                      digest.update(data); out.write(data)
+              actual=digest.hexdigest()
+              if count!=size: raise ValueError('Incomplete APK')
+              expected=asset.get('digest')
+              if expected and expected!='sha256:'+actual: raise ValueError('GitHub digest mismatch')
+              return actual
+          
+          def choose(entries, item):
+              prior=entries.get(item['package'])
+              if prior and prior['versionCode']==item['versionCode'] and prior['sha256']!=item['sha256']:
+                  raise ValueError('Conflicting APKs with same package and versionCode: '+item['package']+' — increment versionCode or remove obsolete asset')
+              if not prior or item['versionCode']>prior['versionCode']: entries[item['package']]=item
+          
+          def main():
+              sdk=pathlib.Path(os.environ.get('ANDROID_HOME') or os.environ['ANDROID_SDK_ROOT'])
+              tools=sorted((sdk/'build-tools').glob('*'),key=lambda p:tuple(map(int,re.findall(r'\d+',p.name))),reverse=True)
+              tool=next(p for p in tools if (p/'aapt').is_file() and (p/'apksigner').is_file())
+              safe_env={k:v for k,v in os.environ.items() if k not in ('GH_TOKEN','GITHUB_TOKEN')}
+              entries={}
+              for release in pages('releases'):
+                  if release['draft'] or release['prerelease']: continue
+                  for asset in pages(f"releases/{release['id']}/assets"):
+                      if not asset['name'].lower().endswith('.apk') or asset['state']!='uploaded': continue
+                      print('Inspecting '+repr(asset['name']),flush=True)
+                      with tempfile.TemporaryDirectory() as folder:
+                          apk=pathlib.Path(folder)/'asset.apk'
+                          digest=get_apk(asset,apk)
+                          badging=subprocess.check_output([str(tool/'aapt'),'dump','badging',str(apk)],text=True,env=safe_env,timeout=90)
+                          item=parse_badging(badging)
+                          if item is None:
+                              print('Skipping non-Boosted package',flush=True); continue
+                          subprocess.run([str(tool/'apksigner'),'verify',str(apk)],check=True,env=safe_env,timeout=90)
+                          item.update(sha256=digest,url=asset['browser_download_url'])
+                          choose(entries,item)
+              if len(entries)>100: raise ValueError('Store currently supports up to 100 published packages')
+              content=(json.dumps({'releases':sorted(entries.values(),key=lambda a:a['package'])},ensure_ascii=False,indent=2)+'\n').encode()
+              if len(content)>512*1024: raise ValueError('Catalogue too large')
+              from urllib.error import HTTPError
+              try: old=api('contents/catalog.json?ref='+branch)
+              except HTTPError as exc:
+                  if exc.code!=404: raise
+                  old=None
+              if old and base64.b64decode(old['content'])==content:
+                  print('Catalogue already current'); return
+              payload={'message':'Automatically refresh Boosted APK catalogue','branch':branch,'content':base64.b64encode(content).decode()}
+              if old: payload['sha']=old['sha']
+              api('contents/catalog.json','PUT',payload)
+              print(f'Published {len(entries)} apps')
+          
+          if __name__=='__main__': main()
+          PYTHON
