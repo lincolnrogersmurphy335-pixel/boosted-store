@@ -25,6 +25,14 @@
       "url": "https://github.com/lincolnrogersmurphy335-pixel/boosted-store/releases/download/v1.0.0/Boosted.Browser_v1.0.0.apk"
     },
     {
+      "package": "com.boosted.camera",
+      "name": "Boosted Camera",
+      "versionCode": 1,
+      "versionName": "1.0.0",
+      "sha256": "57b11df98b427b316204b96b262c90d0f45ba2fc84221478a84463af5726efb7",
+      "url": "https://github.com/lincolnrogersmurphy335-pixel/boosted-store/releases/download/v1.0.0/Boosted.Camera.apk"
+    },
+    {
       "package": "com.boosted.contacts",
       "name": "Boosted Contacts",
       "versionCode": 1,
